@@ -1,0 +1,22 @@
+# Render Blueprint for the Re : O Day SSH/SFTP terminal gateway.
+# Free plan, Singapore region, no credit card required.
+# Deploy: Render dashboard -> New -> Blueprint -> pick this repo, or create
+# the Web Service manually with Root Directory = gateway (see README.md).
+# TERMINAL_GATEWAY_SECRET is prompted at deploy time (sync: false) and must
+# match the Worker secret of the same name. Never commit its value.
+services:
+  - type: web
+    name: re-o-day-terminal-gateway
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: TERMINAL_GATEWAY_SECRET
+        sync: false
+      # TERMINAL_GATEWAY_ALLOW_PRIVATE must NEVER be set in production.
+      # It exists only for the local proof script (test/proof.js).
