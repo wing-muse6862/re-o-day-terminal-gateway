@@ -29,9 +29,14 @@
 // - Audit log lines contain only timestamp, userId, host, port, protocol
 //   and result. Never credentials, never terminal/file content.
 //
-// Mosh is NOT provided and never faked: true Mosh needs UDP transport, a
-// mosh-server on the target host and a client speaking the SSP protocol.
-// This gateway speaks TCP/WebSocket only and cannot carry Mosh.
+// Mosh is REAL, gateway-bridged: after the same host-key confirmation and
+// credential auth as SSH, the gateway uses that SSH session only to run
+// `mosh-server new` on the target (the standard Mosh bootstrap), then
+// spawns a genuine mosh-client (mosh-bridge.py PTY) speaking SSP over UDP
+// to the target. App<->gateway stays WSS; gateway<->target is true Mosh.
+// The session key reaches mosh-client via its MOSH_KEY env, never argv,
+// and is never logged. The target must have mosh-server installed and its
+// UDP port (default 60001+) reachable from this gateway.
 "use strict";
 
 const http = require("node:http");
@@ -40,6 +45,9 @@ const dns = require("node:dns").promises;
 const net = require("node:net");
 const { WebSocketServer } = require("ws");
 const { Client: SshClient } = require("ssh2");
+const { spawn, spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const PORT = Number(process.env.PORT) || 8080;
 const SECRET = process.env.TERMINAL_GATEWAY_SECRET || "";
@@ -58,6 +66,28 @@ const AUTH_ATTEMPTS_PER_IP = 30;
 const AUTH_WINDOW_MS = 10 * 60 * 1000;
 const SFTP_MAX_BYTES = 5 * 1024 * 1024;
 const MAX_WS_PAYLOAD = 8 * 1024 * 1024; // headroom for base64 SFTP upload
+const MOSH_BOOTSTRAP_TIMEOUT_MS = 20_000;
+// Mosh is available only when a real mosh-client binary is present (the
+// Docker image installs the mosh package). /health reports this honestly.
+const MOSH_CLIENT_BIN = process.env.MOSH_CLIENT_BIN || "mosh-client";
+const MOSH_BRIDGE = path.join(__dirname, "mosh-bridge.py");
+const MOSH_AVAILABLE = (() => {
+  try {
+    if (!fs.existsSync(MOSH_BRIDGE)) return false;
+    const r = spawnSync(MOSH_CLIENT_BIN, ["--version"], { timeout: 5000 });
+    return r.status === 0 || /mosh/i.test(String(r.stdout || "") + String(r.stderr || ""));
+  } catch { return false; }
+})();
+
+// Parse the `MOSH CONNECT <udp-port> <session-key>` line mosh-server
+// prints on bootstrap. Returns null on anything unexpected.
+function parseMoshConnect(output) {
+  const m = /^MOSH CONNECT (\d{1,5}) ([A-Za-z0-9+/=]{22,})\s*$/m.exec(String(output || ""));
+  if (!m) return null;
+  const port = Number(m[1]);
+  if (port < 1 || port > 65535) return null;
+  return { port, key: m[2] };
+}
 
 function audit(userId, host, port, protocol, result) {
   // Metadata only — never credentials, never content.
@@ -101,11 +131,15 @@ function verifyToken(token) {
   pruneJti(nowSec);
   if (usedJti.has(claims.jti)) throw new Error("replayed");
   usedJti.set(claims.jti, claims.exp);
-  if (!["ssh", "sftp"].includes(claims.protocol)) throw new Error("bad_protocol");
+  if (!["ssh", "sftp", "mosh"].includes(claims.protocol)) throw new Error("bad_protocol");
   if (typeof claims.host !== "string" || !claims.host ||
       !Number.isInteger(claims.port) || claims.port < 1 || claims.port > 65535 ||
       typeof claims.username !== "string" || !claims.username ||
       typeof claims.sub !== "string" || !claims.sub) {
+    throw new Error("bad_claims");
+  }
+  if (claims.moshPort !== undefined &&
+      (!Number.isInteger(claims.moshPort) || claims.moshPort < 1024 || claims.moshPort > 65535)) {
     throw new Error("bad_claims");
   }
   return claims;
@@ -261,6 +295,7 @@ function handleConnection(ws, req) {
   let ssh = null;
   let shellStream = null;
   let sftp = null;
+  let moshProc = null;
   let counted = false;
 
   const sendJson = (obj) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj)); };
@@ -290,6 +325,12 @@ function handleConnection(ws, req) {
     clearTimeout(idleTimer);
     try { shellStream?.close(); } catch {}
     try { ssh?.end(); } catch {}
+    if (moshProc) {
+      const p = moshProc; moshProc = null;
+      try { p.stdin.end(); } catch {}
+      try { p.kill("SIGHUP"); } catch {}
+      setTimeout(() => { try { p.kill("SIGKILL"); } catch {} }, 2000).unref();
+    }
     if (counted) {
       counted = false;
       activeSessions -= 1;
@@ -306,8 +347,9 @@ function handleConnection(ws, req) {
 
   ws.on("message", async (data, isBinary) => {
     touch();
-    if (stage === "ready" && claims.protocol === "ssh" && isBinary) {
-      shellStream?.write(data);
+    if (stage === "ready" && (claims.protocol === "ssh" || claims.protocol === "mosh") && isBinary) {
+      if (claims.protocol === "mosh") { try { moshProc?.stdin.write(data); } catch {} }
+      else shellStream?.write(data);
       return;
     }
     let msg;
@@ -392,6 +434,7 @@ function handleConnection(ws, req) {
         creds.password = creds.privateKey = creds.passphrase = undefined;
       }
       ssh.on("close", () => {
+        if (claims.protocol === "mosh" && moshProc) return; // bootstrap SSH done; Mosh carries on
         if (stage !== "closed") {
           sendJson({ type: "closed", reason: "ssh_closed" });
           audit(claims.sub, claims.host, claims.port, claims.protocol, "ssh_closed");
@@ -402,8 +445,14 @@ function handleConnection(ws, req) {
       ssh.on("error", () => { /* close handler reports */ });
       try {
         if (claims.protocol === "ssh") await openShell();
+        else if (claims.protocol === "mosh") await openMosh();
         else await openSftp();
-      } catch {
+      } catch (err) {
+        if (claims.protocol === "mosh") {
+          return fail("mosh_bootstrap_failed",
+            "Mosh 起唔到：目標主機要安裝 mosh（mosh-server），而且 UDP port（預設 60001 起）要俾 gateway 連到。SSH 登入本身已成功，唔係密碼問題。",
+            "mosh_bootstrap_failed");
+        }
         return fail("channel_failed", "開唔到 SSH channel／SFTP subsystem。", "channel_failed");
       }
       stage = "ready";
@@ -415,10 +464,12 @@ function handleConnection(ws, req) {
 
     if (stage === "ready") {
       if (msg.type === "ping") { sendJson({ type: "pong" }); return; }
-      if (claims.protocol === "ssh" && msg.type === "resize") {
+      if ((claims.protocol === "ssh" || claims.protocol === "mosh") && msg.type === "resize") {
         const cols = Math.max(10, Math.min(500, Number(msg.cols) || 80));
         const rows = Math.max(5, Math.min(300, Number(msg.rows) || 24));
-        shellStream?.setWindow(rows, cols, 0, 0);
+        if (claims.protocol === "mosh") {
+          try { moshProc?.stdio[3].write(JSON.stringify({ cols, rows }) + "\n"); } catch {}
+        } else shellStream?.setWindow(rows, cols, 0, 0);
         return;
       }
       if (claims.protocol === "sftp" && msg.type === "sftp") {
@@ -448,6 +499,58 @@ function handleConnection(ws, req) {
           }
         });
         resolve();
+      });
+    });
+  }
+
+  // Real Mosh: bootstrap mosh-server over the authenticated SSH session
+  // (credentials already verified against the confirmed host key; password
+  // never touches argv/env/logs), then bridge a genuine mosh-client PTY.
+  function openMosh() {
+    return new Promise((resolve, reject) => {
+      if (!MOSH_AVAILABLE) return reject(new Error("mosh_client_missing"));
+      const portArg = claims.moshPort ? ` -p ${claims.moshPort}` : "";
+      const cmd = `mosh-server new -s -c 256 -l LANG=C.UTF-8${portArg}`;
+      const timer = setTimeout(() => reject(new Error("mosh_bootstrap_timeout")),
+        MOSH_BOOTSTRAP_TIMEOUT_MS);
+      ssh.exec(cmd, (err, stream) => {
+        if (err) { clearTimeout(timer); return reject(err); }
+        let out = "";
+        stream.on("data", (d) => { out += d.toString("utf8"); if (out.length > 8192) out = out.slice(-8192); });
+        stream.stderr?.on("data", () => { /* mosh-server banner; not forwarded/logged */ });
+        stream.on("close", () => {
+          clearTimeout(timer);
+          const conn = parseMoshConnect(out);
+          out = "";
+          if (!conn) return reject(new Error("mosh_server_no_connect_line"));
+          const proc = spawn("python3",
+            [MOSH_BRIDGE, targetIp, String(conn.port), "80", "24"],
+            { env: { ...process.env, MOSH_KEY: conn.key, MOSH_CLIENT_BIN,
+                     TERM: "xterm-256color", LANG: "C.UTF-8" },
+              stdio: ["pipe", "pipe", "pipe", "pipe"] });
+          conn.key = "";
+          moshProc = proc;
+          let started = false;
+          proc.stdout.on("data", (chunk) => {
+            touch();
+            if (ws.readyState === ws.OPEN) ws.send(chunk, { binary: true });
+          });
+          proc.stderr.on("data", () => { /* bridge diagnostics never forwarded */ });
+          proc.on("error", (e) => { if (!started) reject(e); });
+          proc.on("exit", () => {
+            if (moshProc === proc) moshProc = null;
+            if (stage !== "closed") {
+              sendJson({ type: "closed", reason: "mosh_closed" });
+              audit(claims.sub, claims.host, claims.port, claims.protocol, "mosh_closed");
+              cleanup();
+              try { ws.close(1000, "mosh_closed"); } catch {}
+            }
+          });
+          // Bootstrap SSH session is no longer needed.
+          try { ssh.end(); } catch {}
+          started = true;
+          resolve();
+        });
       });
     });
   }
@@ -528,9 +631,11 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       ok: true, service: "re-o-day-terminal-gateway",
-      ssh: true, sftp: true, mosh: false,
+      ssh: true, sftp: true, mosh: MOSH_AVAILABLE,
       configured: Boolean(SECRET),
-      note: "Mosh not provided: needs UDP + mosh-server + SSP client.",
+      note: MOSH_AVAILABLE
+        ? "Mosh gateway-bridged: real mosh-client SSP/UDP from gateway to target (target needs mosh-server + UDP 60001+ reachable); app leg is WSS."
+        : "Mosh unavailable: mosh-client binary not present in this gateway image.",
     }));
     return;
   }
@@ -550,4 +655,4 @@ if (require.main === module) {
   server.listen(PORT, () => console.log(`terminal-gateway listening on :${PORT}`));
 }
 
-module.exports = { verifyToken, isPrivateIp, resolveTarget, fingerprintOf, keyTypeOf, server };
+module.exports = { verifyToken, isPrivateIp, resolveTarget, fingerprintOf, keyTypeOf, parseMoshConnect, MOSH_AVAILABLE, server };

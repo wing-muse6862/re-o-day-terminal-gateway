@@ -2,13 +2,16 @@
   "name": "re-o-day-terminal-gateway",
   "version": "0.1.0",
   "private": true,
-  "description": "SSH/SFTP WebSocket gateway for Re : O Day . The Circlo Diary (Workers cannot run an SSH client; this small Node service can).",
+  "description": "SSH/SFTP/Mosh (gateway-bridged real mosh-client) WebSocket gateway for Re : O Day . The Circlo Diary.",
   "type": "commonjs",
   "main": "server.js",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node server.js",
-    "proof": "node test/proof.js"
+    "proof": "node test/proof.js",
+    "proof:mosh": "node test/mosh-proof.js"
   },
   "dependencies": {
     "ssh2": "^1.16.0",

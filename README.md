@@ -9,9 +9,14 @@ yet.** Until it is deployed and the backend Worker secrets below are set,
 SSH/SFTP in the app honestly return a 501 blocker. Nothing here fakes a
 connection.
 
-**Mosh is not provided and never faked.** True Mosh needs UDP transport, a
-`mosh-server` on the target host, and a client speaking the SSP protocol.
-This gateway speaks TCP/WebSocket only and cannot carry Mosh.
+**Mosh is real, gateway-bridged.** After the same host-key confirmation and
+credential auth as SSH, the gateway uses that SSH session only to run
+`mosh-server new` on the target (standard Mosh bootstrap), then spawns a
+genuine `mosh-client` in a PTY (`mosh-bridge.py`) speaking SSP over UDP to
+the target. App↔gateway stays WSS; gateway↔target is true Mosh. The target
+must have `mosh-server` installed and UDP 60001+ reachable from the gateway.
+`/health` reports `mosh:true` only when the mosh-client binary is present
+(the Docker image installs the `mosh` package).
 
 ## How it works
 
@@ -19,6 +24,7 @@ This gateway speaks TCP/WebSocket only and cannot carry Mosh.
 app --(1) POST /api/v1/terminal/profiles/:id/gateway-token--> Workers backend
 app <--{gatewayUrl, token}------------------------------------ Workers backend
 app --wss--> gateway --ssh2--> user's SSH/SFTP server
+app --wss--> gateway --mosh-client SSP/UDP--> user's mosh-server (Mosh)
 ```
 
 1. Backend checks auth + consent + profile ownership, then mints a 90-second
